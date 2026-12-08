@@ -6,14 +6,20 @@ Xero sales invoices from the command line: draft, review, approve and email. pay
 
 ## Install
 
-From source, with a Rust toolchain:
+From crates.io, with a Rust toolchain:
+
+```sh
+cargo install payup-cli --locked   # installs the `payup` binary
+```
+
+From source:
 
 ```sh
 git clone https://github.com/paddo/payup && cd payup
 cargo install --path . --locked --root ~/.local   # installs ~/.local/bin/payup
 ```
 
-macOS and Linux; it does not build on Windows. payup is not on crates.io: `cargo install payup` installs a different tool. It has been run against an Australian Xero organisation only. Sales-tax fields that only US organisations use are not copied by `clone` or `reword`.
+macOS and Linux; it does not build on Windows. The crate is `payup-cli`: `cargo install payup` installs a different tool. It has been run against an Australian Xero organisation only. Sales-tax fields that only US organisations use are not copied by `clone` or `reword`.
 
 ## Set up
 

@@ -1,5 +1,5 @@
 [package]
-name = "payup"
+name = "payup-cli"
 version = "0.1.0"
 edition = "2021"
 description = "Unofficial command-line tool for Xero sales invoices: draft, review, approve and email"
@@ -8,6 +8,10 @@ repository = "https://github.com/paddo/payup"
 readme = "README.md"
 keywords = ["xero", "invoice", "accounting", "cli"]
 categories = ["command-line-utilities"]
+
+[[bin]]
+name = "payup"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

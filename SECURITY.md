@@ -11,7 +11,8 @@ not a public issue.
 payup stores a Xero refresh token at `~/.config/payup/credentials.json`
 (file mode 0600, under a 0700 directory), with the app's client id and the
 organisation's tenant id. Anyone who can read that file can read and write
-invoices, contacts and attachments in your Xero organisation, and can email
+invoices, contacts and attachments in your Xero organisation, can read its
+bank transactions, and can email
 your customers from it, until the token expires or you disconnect the app.
 
 If the file leaks, remove the connection in Xero (Settings, Connected apps) or
@@ -23,10 +24,10 @@ payup has no client secret. It signs in with the PKCE flow.
 ## Scope of access
 
 payup acts as the Xero user who approved the sign-in, with the scopes
-`offline_access`, `accounting.invoices`, `accounting.contacts` and
-`accounting.attachments`. Those scopes also cover bills, although payup itself
-refuses to change one. It grants no access that user does not already have in
-Xero.
+`offline_access`, `accounting.invoices`, `accounting.contacts`,
+`accounting.attachments` and `accounting.banktransactions.read`. Those scopes
+also cover bills, although payup itself refuses to change one. It grants no
+access that user does not already have in Xero.
 
 ## Actions that cannot be undone
 

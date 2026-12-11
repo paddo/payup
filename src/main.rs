@@ -26,20 +26,27 @@ enum Cmd {
         /// the email address of the contact person to leave off
         email: String,
     },
+    /// Change a contact's name
+    Rename {
+        /// the contact: a contact id, or the exact name of one active contact
+        contact: String,
+        /// the new name
+        name: String,
+    },
     /// Create a draft sales invoice; nothing is sent
     Draft {
         /// the contact: a contact id, or a search that matches exactly one active contact
         #[arg(long)]
         to: String,
-        /// a line as three values: description, quantity, unit price; repeat for more
-        #[arg(long, num_args = 3, value_names = ["DESCRIPTION", "QUANTITY", "UNIT_PRICE"], required = true, action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        /// a line as four values: description, quantity, unit price, Xero account code; repeat for more
+        #[arg(long, num_args = 4, value_names = ["DESCRIPTION", "QUANTITY", "UNIT_PRICE", "ACCOUNT"], required = true, action = clap::ArgAction::Append, allow_hyphen_values = true)]
         line: Vec<String>,
-        /// the Xero account code for every line, e.g. 200
-        #[arg(long)]
-        account: String,
         /// whether the unit prices include tax
         #[arg(long, value_enum)]
         prices: Prices,
+        /// the Xero tax type for every line, e.g. OUTPUT; each account's default applies when this is absent
+        #[arg(long)]
+        tax: Option<String>,
         /// due date, YYYY-MM-DD
         #[arg(long)]
         due: String,
@@ -83,6 +90,14 @@ enum Cmd {
     },
     /// Show one invoice by id
     Show { id: String },
+    /// List the spend-money lines coded to one account, oldest first
+    Spent {
+        /// the Xero account code that holds the costs, e.g. 429
+        account: String,
+        /// the first transaction date to include, YYYY-MM-DD
+        #[arg(long)]
+        from: String,
+    },
     /// Delete a draft invoice, or void an approved invoice that has no payment
     Void {
         id: String,
@@ -169,12 +184,12 @@ fn number(s: &str, what: &str) -> Result<f64> {
         .ok_or_else(|| anyhow!("{what} is not a number: {s}"))
 }
 
-fn due_date(s: &str) -> Result<()> {
+fn iso_date(s: &str) -> Result<()> {
     let b = s.as_bytes();
     let shaped = b.len() == 10
         && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
     if !shaped {
-        bail!("the due date must be YYYY-MM-DD: {s}");
+        bail!("a date must be YYYY-MM-DD: {s}");
     }
     Ok(())
 }
@@ -233,6 +248,10 @@ fn resolve_contact(xero: &Xero, to: &str) -> Result<Value> {
             many.iter().map(contact_line).collect::<Vec<_>>().join("\n")
         ),
     }
+}
+
+fn is_named(contact: &Value, typed: &str) -> bool {
+    text(contact, "Name").eq_ignore_ascii_case(typed)
 }
 
 fn fetch_invoice(xero: &Xero, id: &str) -> Result<Value> {
@@ -317,6 +336,36 @@ fn copy_line(source: &Value) -> Value {
     copy
 }
 
+// Xero's line amount holds the tax only when the transaction's amounts are tax inclusive.
+fn before_tax(line_amount_types: &str, line: &Value) -> f64 {
+    let amount = line["LineAmount"].as_f64().unwrap_or(0.0);
+    match line_amount_types {
+        "Inclusive" => amount - line["TaxAmount"].as_f64().unwrap_or(0.0),
+        _ => amount,
+    }
+}
+
+fn draft_lines(values: &[String], tax: Option<&str>) -> Result<Vec<Value>> {
+    values
+        .chunks(4)
+        .map(|l| {
+            if l[3].is_empty() || l[3].starts_with('-') {
+                bail!("--line takes four values: description, quantity, unit price, account code; \"{}\" is not an account code", l[3]);
+            }
+            let mut line = json!({
+                "Description": l[0],
+                "Quantity": number(&l[1], "quantity")?,
+                "UnitAmount": number(&l[2], "unit price")?,
+                "AccountCode": l[3],
+            });
+            if let Some(tax) = tax {
+                line["TaxType"] = json!(tax);
+            }
+            Ok(line)
+        })
+        .collect()
+}
+
 fn create_draft(xero: &Xero, invoice: Value) -> Result<()> {
     let created = xero.put("/Invoices?unitdp=4", &json!({ "Invoices": [invoice] }))?;
     let made = &created["Invoices"][0];
@@ -331,7 +380,20 @@ fn create_draft(xero: &Xero, invoice: Value) -> Result<()> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Login => {
-            let client_id = prompt("Client id")?;
+            let client_id = match xero::stored_client_id() {
+                Some(stored) => {
+                    let typed = prompt(&format!("Client id (press Enter to keep {stored})"))?;
+                    if typed.is_empty() { stored } else { typed }
+                }
+                None => {
+                    println!(
+                        "payup signs in through your own Xero app. Open the app at {}, go to Configuration and copy the Client id.\nIf you have no app yet, create one first: the README lists the steps.",
+                        xero::APPS_URL
+                    );
+                    xero::open_in_browser(xero::APPS_URL);
+                    prompt("Client id")?
+                }
+            };
             let organisation = xero::login(&client_id)?;
             println!("Signed in to {organisation}");
         }
@@ -376,19 +438,30 @@ fn main() -> Result<()> {
             }
             println!("{} now emails: {}", text(&after, "Name"), recipients(&after).join(", "));
         }
-        Cmd::Draft { to, line, account, prices, due, reference, number: invoice_number } => {
-            due_date(&due)?;
-            let lines = line
-                .chunks(3)
-                .map(|l| {
-                    Ok(json!({
-                        "Description": l[0],
-                        "Quantity": number(&l[1], "quantity")?,
-                        "UnitAmount": number(&l[2], "unit price")?,
-                        "AccountCode": account,
-                    }))
-                })
-                .collect::<Result<Vec<Value>>>()?;
+        Cmd::Rename { contact, name } => {
+            let xero = Xero::connect()?;
+            let before = resolve_contact(&xero, &contact)?;
+            // The search also matches on email addresses and people's names, so a name must match in full.
+            if !is_uuid(&contact) && !is_named(&before, &contact) {
+                bail!(
+                    "\"{contact}\" is not the exact name of the contact it matches; nothing was changed. Pass the exact name or the contact id:\n{}",
+                    contact_line(&before)
+                );
+            }
+            let id = text(&before, "ContactID").to_string();
+            println!("Renaming {}  {id}", shown(&before, "Name"));
+            // Xero trims the name it stores.
+            let name = name.trim();
+            xero.post(&format!("/Contacts/{id}"), &json!({ "Contacts": [{ "ContactID": id, "Name": name }] }))?;
+            let after = fetch_contact(&xero, &id)?;
+            if text(&after, "Name") != name {
+                bail!("the contact is still named {}; check the contact in Xero", text(&after, "Name"));
+            }
+            println!("{} is now {}  {id}", text(&before, "Name"), text(&after, "Name"));
+        }
+        Cmd::Draft { to, line, prices, tax, due, reference, number: invoice_number } => {
+            iso_date(&due)?;
+            let lines = draft_lines(&line, tax.as_deref())?;
             let xero = Xero::connect()?;
             let contact = resolve_contact(&xero, &to)?;
             let mut invoice = json!({
@@ -408,7 +481,7 @@ fn main() -> Result<()> {
             create_draft(&xero, invoice)?;
         }
         Cmd::Clone { id, due, reference, number: invoice_number } => {
-            due_date(&due)?;
+            iso_date(&due)?;
             let xero = Xero::connect()?;
             let source = fetch_invoice(&xero, &id)?;
             if text(&source, "Type") != "ACCREC" {
@@ -537,6 +610,40 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Show { id } => print_invoice(&Xero::connect()?, &id)?,
+        Cmd::Spent { account, from } => {
+            iso_date(&from)?;
+            let filter = format!(
+                "Type==\"SPEND\" AND Status==\"AUTHORISED\" AND Date>=DateTime({}, {}, {})",
+                &from[..4],
+                &from[5..7],
+                &from[8..]
+            );
+            let xero = Xero::connect()?;
+            for page in 1.. {
+                let page = page.to_string();
+                let found = xero.get("/BankTransactions", &[("where", filter.as_str()), ("order", "Date"), ("page", page.as_str())])?;
+                let transactions = found["BankTransactions"].as_array().cloned().unwrap_or_default();
+                for transaction in &transactions {
+                    let lines = transaction["LineItems"].as_array().into_iter().flatten();
+                    for line in lines.filter(|line| text(line, "AccountCode") == account) {
+                        println!(
+                            "{}  {}  {:.2} + {} tax ({} {})  {}  {}",
+                            date(transaction, "Date"),
+                            shown(&transaction["Contact"], "Name"),
+                            before_tax(text(transaction, "LineAmountTypes"), line),
+                            line["TaxAmount"],
+                            line["LineAmount"],
+                            text(transaction, "LineAmountTypes"),
+                            text(transaction, "CurrencyCode"),
+                            shown(line, "Description")
+                        );
+                    }
+                }
+                if transactions.len() < 100 {
+                    break;
+                }
+            }
+        }
         Cmd::Void { id, number: expected } => {
             let xero = Xero::connect()?;
             let invoice = fetch_invoice(&xero, &id)?;
@@ -618,10 +725,18 @@ mod tests {
     }
 
     #[test]
-    fn due_date_shape() {
-        assert!(due_date("2027-01-31").is_ok());
-        assert!(due_date("31/01/2027").is_err());
-        assert!(due_date("2027-1-31").is_err());
+    fn iso_date_shape() {
+        assert!(iso_date("2027-01-31").is_ok());
+        assert!(iso_date("31/01/2027").is_err());
+        assert!(iso_date("2027-1-31").is_err());
+    }
+
+    #[test]
+    fn the_amount_before_tax_follows_the_line_amount_type() {
+        let line = json!({ "LineAmount": 110.0, "TaxAmount": 10.0 });
+        assert_eq!(before_tax("Inclusive", &line), 100.0);
+        assert_eq!(before_tax("Exclusive", &line), 110.0);
+        assert_eq!(before_tax("NoTax", &line), 110.0);
     }
 
     #[test]
@@ -629,6 +744,49 @@ mod tests {
         assert_eq!(number("-50", "unit price").unwrap(), -50.0);
         assert!(number("two", "quantity").is_err());
         assert!(number("inf", "quantity").is_err());
+    }
+
+    #[test]
+    fn each_draft_line_has_its_own_account() {
+        let cli = Cli::try_parse_from([
+            "payup", "draft", "--to", "Acme", "--prices", "exclusive", "--due", "2027-01-31",
+            "--line", "Fee", "1", "1500", "200", "--line", "Credit", "1", "-50.25", "260",
+        ])
+        .unwrap();
+        let Cmd::Draft { line, .. } = cli.cmd else { panic!("not a draft") };
+        assert_eq!(
+            json!(draft_lines(&line, None).unwrap()),
+            json!([
+                { "Description": "Fee", "Quantity": 1.0, "UnitAmount": 1500.0, "AccountCode": "200" },
+                { "Description": "Credit", "Quantity": 1.0, "UnitAmount": -50.25, "AccountCode": "260" },
+            ])
+        );
+        assert!(draft_lines(&line, Some("OUTPUT")).unwrap().iter().all(|l| l["TaxType"] == "OUTPUT"));
+    }
+
+    #[test]
+    fn a_draft_line_rejects_a_flag_or_nothing_as_its_account() {
+        let parse = |last: &str| {
+            let cli = Cli::try_parse_from([
+                "payup", "draft", "--to", "Acme", "--prices", "exclusive", "--due", "2027-01-31",
+                "--line", "Fee", "1", "1500", last,
+            ])
+            .unwrap();
+            let Cmd::Draft { line, .. } = cli.cmd else { panic!("not a draft") };
+            draft_lines(&line, None)
+        };
+        assert!(parse("--tax=OUTPUT").is_err());
+        assert!(parse("").is_err());
+        assert!(parse("200").is_ok());
+    }
+
+    #[test]
+    fn rename_takes_a_search_only_when_it_is_the_whole_name() {
+        let contact = json!({ "Name": "Acme Pty Ltd", "EmailAddress": "smith@acme.example" });
+        assert!(is_named(&contact, "Acme Pty Ltd"));
+        assert!(is_named(&contact, "acme pty ltd"));
+        assert!(!is_named(&contact, "Acme"));
+        assert!(!is_named(&contact, "smith"));
     }
 
     #[test]

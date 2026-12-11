@@ -17,10 +17,11 @@ const AUTHORIZE_URL: &str = "https://login.xero.com/identity/connect/authorize";
 const TOKEN_URL: &str = "https://identity.xero.com/connect/token";
 const CONNECTIONS_URL: &str = "https://api.xero.com/connections";
 const API: &str = "https://api.xero.com/api.xro/2.0";
-const SCOPE: &str = "offline_access accounting.invoices accounting.contacts accounting.attachments";
+const SCOPE: &str = "offline_access accounting.invoices accounting.contacts accounting.attachments accounting.banktransactions.read";
 // Xero accepts http://localhost as a redirect URI but not http://127.0.0.1. The app in the Xero
 // developer portal MUST list exactly this address.
 pub const REDIRECT_URI: &str = "http://localhost:8917/callback";
+pub const APPS_URL: &str = "https://developer.xero.com/app/manage";
 const LISTEN: &str = "127.0.0.1:8917";
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +81,15 @@ fn read_credentials() -> Result<Credentials> {
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+pub fn stored_client_id() -> Option<String> {
+    read_credentials().ok().map(|credentials| credentials.client_id)
+}
+
+pub fn open_in_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(opener).arg(url).status();
 }
 
 fn http_client() -> Result<Client> {
@@ -208,8 +218,7 @@ pub fn login(client_id: &str) -> Result<String> {
         ],
     )?;
     println!("Open this address in your browser and approve the connection:\n{url}");
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let _ = std::process::Command::new(opener).arg(url.as_str()).status();
+    open_in_browser(url.as_str());
     let code = receive_code(&listener, &state)?;
     let tokens = request_tokens(
         &http,

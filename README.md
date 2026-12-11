@@ -36,7 +36,7 @@ payup signs in with the PKCE flow. That flow works on Xero's free plan for an ap
    - **Billing account country** and **plan**: the Free plan is enough.
 3. Accept Xero's terms and create the app.
 4. On the app's **Configuration** page, copy the **Client id**. It is not a secret.
-5. Run `payup login`, paste the client id, and approve the connection in the browser.
+5. Run `payup login`. It opens the page of your apps and asks for the client id; paste it, then approve the connection in the browser. A later `payup login` offers the stored client id, so you only press Enter.
 
 payup then stores a refresh token in `~/.config/payup/credentials.json` (mode 0600). The sign-in lapses after 60 days without use; run `payup login` again then.
 
@@ -44,25 +44,31 @@ payup then stores a refresh token in `~/.config/payup/credentials.json` (mode 06
 
 ```sh
 payup contacts "acme"                         # find a contact; the last field is its id
-payup draft --to "Acme Pty Ltd" --account 200 --prices exclusive --due 2027-01-31 \
+payup draft --to "Acme Pty Ltd" --prices exclusive --due 2027-01-31 \
   --number ACME-012 \
-  --line "Consulting, December" 10 150 --line "Travel" 1 320.50
+  --line "Consulting, December" 10 150 200 --line "Travel" 1 320.50 429
 payup clone <invoice-id> --due 2027-02-28 --number ACME-013   # copy the contact and lines
 payup reword <invoice-id> 2 "Travel to site"  # change one line's description on a draft
 payup attach <invoice-id> timesheet.pdf       # the customer sees it on the online invoice
 payup list --status draft
 payup show <invoice-id>                       # lines, Xero's totals, attachments, recipients
+payup spent 429 --from 2027-01-01             # costs in one account that you can pass on
 payup send <invoice-id> --total 1815.00       # approve, then email from Xero
 payup exclude "Acme Pty Ltd" someone@acme.example   # stop emailing one contact person
+payup rename "Acme Pty Ltd" "Acme Holdings Pty Ltd"   # change a contact's name
 payup void <invoice-id> --number ACME-012     # delete a draft, or void an approved invoice
 ```
 
 Run `payup <command> --help` for the details.
 
 - `draft`, `clone`, `reword` and `attach` work on drafts and send nothing. `attach` refuses an invoice that is not a draft, because the customer can open an attachment on the online invoice at once.
-- `--line` takes three values: description, quantity, unit price. Repeat it for more lines.
-- `--account` is your Xero account code for the income, and `--prices` says whether the unit prices include tax (`inclusive`, `exclusive` or `no-tax`).
+- `--line` takes four values: description, quantity, unit price, account code. Repeat it for more lines.
+- The account code is your Xero account for that line, so one invoice can mix income and a recovered expense.
+- `--prices` says whether the unit prices include tax (`inclusive`, `exclusive` or `no-tax`).
+- `--tax` sets one Xero tax type, for example `OUTPUT`, on every line. Without it each line takes the default tax of its account, which can be wrong for an expense account on a sales invoice. `payup show` prints the tax type of each line.
 - Xero calculates every amount. payup prints the subtotal, tax and total that Xero returns.
+- `spent` lists each spend-money line that is coded to the account, from the `--from` date: date, contact, amount before tax, tax, Xero's line amount with Inclusive, Exclusive or NoTax in brackets, currency and description. It does not know which lines you have already invoiced; pick the date for that.
+- `rename` takes the contact id or the contact's exact name. It refuses a search that finds the contact only through part of a name, a person's name or an email address.
 - `void` deletes a draft and voids an approved invoice that has no payment or credit. It needs the invoice number as well as the id, and it stops when they do not match. A voided invoice stays in Xero as a record and cannot be restored; the customer is not told.
 
 ### Send
@@ -84,6 +90,8 @@ What Xero's API decides, and payup cannot change:
 - `clone` gives the new invoice today's exchange rate, not the rate of the invoice it copies.
 - `payup list` shows the first page (100 invoices) and says so when there are more.
 - Sales invoices only. payup refuses to approve, email or attach to a bill.
+- `spent` reads spend-money transactions only. It does not show bills, refunds or manual journals.
+- A sign-in from before `spent` existed lacks the scope to read bank transactions; run `payup login` again.
 - The due date must be `YYYY-MM-DD`. The invoice date is the day you create the draft.
 - Xero's free plan allows 1,000 API calls a day.
 

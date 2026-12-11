@@ -19,7 +19,7 @@ git clone https://github.com/paddo/payup && cd payup
 cargo install --path . --locked --root ~/.local   # installs ~/.local/bin/payup
 ```
 
-macOS and Linux; it does not build on Windows. The crate is `payup-cli`: `cargo install payup` installs a different tool. It has been run against an Australian Xero organisation only. Sales-tax fields that only US organisations use are not copied by `clone` or `reword`.
+macOS and Linux; it does not build on Windows. The crate is `payup-cli`: `cargo install payup` installs a different tool. It has been run against an Australian Xero organisation only. Sales-tax fields that only US organisations use are not copied by `clone`, `reword` or `retax`.
 
 ## Set up
 
@@ -49,6 +49,7 @@ payup draft --to "Acme Pty Ltd" --prices exclusive --due 2027-01-31 \
   --line "Consulting, December" 10 150 200 --line "Travel" 1 320.50 429
 payup clone <invoice-id> --due 2027-02-28 --number ACME-013   # copy the contact and lines
 payup reword <invoice-id> 2 "Travel to site"  # change one line's description on a draft
+payup retax <invoice-id> 2 OUTPUT             # change one line's tax type on a draft
 payup attach <invoice-id> timesheet.pdf       # the customer sees it on the online invoice
 payup list --status draft
 payup show <invoice-id>                       # lines, Xero's totals, attachments, recipients
@@ -61,7 +62,7 @@ payup void <invoice-id> --number ACME-012     # delete a draft, or void an appro
 
 Run `payup <command> --help` for the details.
 
-- `draft`, `clone`, `reword` and `attach` work on drafts and send nothing. `attach` refuses an invoice that is not a draft, because the customer can open an attachment on the online invoice at once.
+- `draft`, `clone`, `reword`, `retax` and `attach` work on drafts and send nothing. `attach` refuses an invoice that is not a draft, because the customer can open an attachment on the online invoice at once.
 - `--line` takes four values: description, quantity, unit price, account code. Repeat it for more lines.
 - The account code is your Xero account for that line, so one invoice can mix income and a recovered expense.
 - `--prices` says whether the unit prices include tax (`inclusive`, `exclusive` or `no-tax`).

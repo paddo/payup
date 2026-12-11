@@ -77,6 +77,15 @@ enum Cmd {
         line: u32,
         description: String,
     },
+    /// Change the tax type of one line of a draft invoice; Xero works the tax out again
+    Retax {
+        id: String,
+        /// the line to change, counted from 1 as `show` prints them
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        line: u32,
+        /// the Xero tax type, e.g. OUTPUT
+        tax: String,
+    },
     /// Attach files to an invoice; the customer sees them on the online invoice
     Attach {
         id: String,
@@ -336,6 +345,24 @@ fn copy_line(source: &Value) -> Value {
     copy
 }
 
+// The stored tax amount belongs to the old tax type, so it is left out and Xero works it out again.
+fn retaxed_line(source: &Value, tax: &str) -> Value {
+    let mut copy = copy_line(source);
+    copy["TaxType"] = json!(tax);
+    copy.as_object_mut().expect("a line is an object").remove("TaxAmount");
+    copy
+}
+
+// `tax` is the new tax type on the line that retax changed, and None on every other line.
+fn retaxed_as_asked(was: &Value, is: &Value, tax: Option<&str>) -> bool {
+    let same = |key: &str| was[key] == is[key];
+    let taxed = match tax {
+        Some(tax) => text(is, "TaxType") == tax,
+        None => same("TaxType") && same("TaxAmount"),
+    };
+    taxed && ["Description", "Quantity", "UnitAmount", "LineAmount", "AccountCode", "ItemCode", "DiscountRate", "Tracking"].into_iter().all(same)
+}
+
 // Xero's line amount holds the tax only when the transaction's amounts are tax inclusive.
 fn before_tax(line_amount_types: &str, line: &Value) -> f64 {
     let amount = line["LineAmount"].as_f64().unwrap_or(0.0);
@@ -559,6 +586,39 @@ fn main() -> Result<()> {
             }
             print_invoice(&xero, &id)?;
         }
+        Cmd::Retax { id, line, tax } => {
+            let xero = Xero::connect()?;
+            let before = fetch_invoice(&xero, &id)?;
+            if text(&before, "Type") != "ACCREC" || text(&before, "Status") != "DRAFT" {
+                bail!("{id} is not a draft sales invoice ({} {})", text(&before, "Type"), text(&before, "Status"));
+            }
+            let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
+            let index = line as usize - 1;
+            if index >= lines.len() {
+                bail!("{} has {} lines", text(&before, "InvoiceNumber"), lines.len());
+            }
+            // Xero deletes any line left out of an update, so every line is sent back by its id.
+            let updated: Vec<Value> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, source)| {
+                    let mut copy = if i == index { retaxed_line(source, &tax) } else { copy_line(source) };
+                    copy["LineItemID"] = source["LineItemID"].clone();
+                    copy
+                })
+                .collect();
+            let update = json!({ "Invoices": [{ "InvoiceID": id, "LineAmountTypes": before["LineAmountTypes"], "LineItems": updated }] });
+            xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
+            let after = fetch_invoice(&xero, &id)?;
+            let now = after["LineItems"].as_array().cloned().unwrap_or_default();
+            let as_asked = now.len() == lines.len()
+                && after["LineAmountTypes"] == before["LineAmountTypes"]
+                && lines.iter().zip(&now).enumerate().all(|(i, (was, is))| retaxed_as_asked(was, is, (i == index).then_some(tax.as_str())));
+            if !as_asked {
+                bail!("the update changed more than the tax type of line {line}; check the invoice in Xero");
+            }
+            print_invoice(&xero, &id)?;
+        }
         Cmd::Attach { id, file } => {
             let files = file
                 .iter()
@@ -716,6 +776,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retaxed_line_drops_its_old_tax_amount() {
+        let line = retaxed_line(&json!({ "Description": "Travel", "UnitAmount": 50.0, "TaxType": "NONE", "TaxAmount": 0.0 }), "OUTPUT");
+        assert_eq!(line, json!({ "Description": "Travel", "UnitAmount": 50.0, "TaxType": "OUTPUT" }));
+    }
+
+    #[test]
+    fn a_retax_changes_only_the_tax_of_its_line() {
+        let was = json!({ "Description": "Travel", "LineAmount": 45.0, "TaxType": "NONE", "TaxAmount": 0.0 });
+        let taxed = json!({ "Description": "Travel", "LineAmount": 45.0, "TaxType": "OUTPUT", "TaxAmount": 4.5 });
+        assert!(retaxed_as_asked(&was, &taxed, Some("OUTPUT")));
+        assert!(retaxed_as_asked(&was, &was, None));
+        assert!(!retaxed_as_asked(&was, &taxed, None));
+        let repriced = json!({ "Description": "Travel", "LineAmount": 44.99, "TaxType": "OUTPUT", "TaxAmount": 4.5 });
+        assert!(!retaxed_as_asked(&was, &repriced, Some("OUTPUT")));
+    }
 
     #[test]
     fn uuid_shape() {

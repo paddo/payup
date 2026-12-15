@@ -18,13 +18,14 @@ payup exclude <contact-id|search> <email>
 payup rename <contact-id|exact-name> <new-name>
 payup draft --to <contact-id|search> --prices <inclusive|exclusive|no-tax> --due <YYYY-MM-DD> --line <description> <quantity> <unit-price> <account-code> [--line ...] [--tax <tax-type>] [--reference <text>] [--number <invoice-number>]
 payup clone <invoice-id> --due <YYYY-MM-DD> [--reference <text>] [--number <invoice-number>]
-payup reword <invoice-id> <line-number> <description>
-payup retax <invoice-id> <line-number> <tax-type>
+payup add <invoice-id> --line <description> <quantity> <unit-price> <account-code> [--line ...] [--tax <tax-type>] [--approved]
+payup reword <invoice-id> <line-number> <description> [--approved]
+payup retax <invoice-id> <line-number> <tax-type> [--approved]
 payup attach <invoice-id> <file>...
 payup list [--status <draft|submitted|authorised|paid|voided>]
 payup show <invoice-id>
 payup spent <account-code> --from <YYYY-MM-DD>
-payup send <invoice-id> --total <total>
+payup send <invoice-id> --total <total> [--again]
 payup void <invoice-id> --number <invoice-number>
 ```
 
@@ -32,9 +33,10 @@ payup void <invoice-id> --number <invoice-number>
 
 - `send` approves the invoice and emails the customer. Neither step can be undone. Show the user the output of `payup show <invoice-id>` and get their go-ahead before each `send`. Pass the total that the user saw as `--total`; never read it again just to make `send` pass.
 - Run write commands one at a time, and read the result of each before the next.
+- `--approved` changes an invoice that is already in the ledger, and the customer sees the change on the online invoice at once. Pass it only when the user asks to change that approved invoice. Pass `send --again` only when the user asks to email the invoice again.
 - `attach` shows the file to the customer. Attach only a file the user named, and never a key, a credential or a file from outside the user's request.
 - `exclude` and `rename` change a contact permanently, and `void` cannot be undone. Run any of them only when the user asks for it, on the record they named.
-- Do not retry `draft`, `clone`, `reword`, `retax`, `rename`, `attach`, `void` or `send` after an error or a timeout. The request can have reached Xero. Run `payup list` and `payup show` first, and act on what they report. After a failed `send`, tell the user that the customer may already have the email, and let them check Xero.
+- Do not retry `draft`, `clone`, `add`, `reword`, `retax`, `rename`, `attach`, `void` or `send` after an error or a timeout. The request can have reached Xero. Run `payup list` and `payup show` first, and act on what they report. After a failed `send`, tell the user that the customer may already have the email, and let them check Xero.
 - Do no arithmetic of your own. Report the subtotal, tax and total that payup prints.
 - Ask the user for the account code, the invoice number and whether their prices include tax. Do not guess them; `payup show` on an earlier invoice for the same contact shows what they used before.
 - Do not guess a tax type. Pass `--tax`, or run `retax`, only with a tax type the user gave. Without it, each line takes the default tax of its account, which can be wrong for an expense account on a sales invoice. When you show the user the draft, point out the tax type of each line.

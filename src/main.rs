@@ -69,15 +69,31 @@ enum Cmd {
         #[arg(long)]
         number: Option<String>,
     },
-    /// Change the description of one line of a draft invoice
+    /// Add lines to the end of an invoice; nothing is sent
+    Add {
+        id: String,
+        /// a line as four values: description, quantity, unit price, Xero account code; repeat for more
+        #[arg(long, num_args = 4, value_names = ["DESCRIPTION", "QUANTITY", "UNIT_PRICE", "ACCOUNT"], required = true, action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        line: Vec<String>,
+        /// the Xero tax type for the new lines, e.g. OUTPUT; each account's default applies when this is absent
+        #[arg(long)]
+        tax: Option<String>,
+        /// allow a change to an approved invoice that has no payment; the customer sees it on the online invoice at once
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Change the description of one line of an invoice
     Reword {
         id: String,
         /// the line to change, counted from 1 as `show` prints them
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
         line: u32,
         description: String,
+        /// allow a change to an approved invoice that has no payment; the customer sees it on the online invoice at once
+        #[arg(long)]
+        approved: bool,
     },
-    /// Change the tax type of one line of a draft invoice; Xero works the tax out again
+    /// Change the tax type of one line of an invoice; Xero works the tax out again
     Retax {
         id: String,
         /// the line to change, counted from 1 as `show` prints them
@@ -85,6 +101,9 @@ enum Cmd {
         line: u32,
         /// the Xero tax type, e.g. OUTPUT
         tax: String,
+        /// allow a change to an approved invoice that has no payment; the customer sees it on the online invoice at once
+        #[arg(long)]
+        approved: bool,
     },
     /// Attach files to an invoice; the customer sees them on the online invoice
     Attach {
@@ -120,6 +139,9 @@ enum Cmd {
         /// the invoice total you reviewed in `show`; send stops if Xero's total differs
         #[arg(long)]
         total: String,
+        /// email an invoice that is already marked as sent, for example after a change to it
+        #[arg(long)]
+        again: bool,
     },
 }
 
@@ -322,6 +344,24 @@ fn removal_status(status: &str) -> Option<&'static str> {
         "DRAFT" | "SUBMITTED" => Some("DELETED"),
         "AUTHORISED" => Some("VOIDED"),
         _ => None,
+    }
+}
+
+fn has_payment(invoice: &Value) -> bool {
+    ["AmountPaid", "AmountCredited"].into_iter().any(|key| invoice[key].as_f64().unwrap_or(0.0) != 0.0)
+}
+
+fn check_editable(invoice: &Value, approved: bool) -> Result<()> {
+    let (kind, status, number) = (text(invoice, "Type"), text(invoice, "Status"), text(invoice, "InvoiceNumber"));
+    if kind != "ACCREC" {
+        bail!("{number} is not a sales invoice (type {kind})");
+    }
+    match status {
+        "DRAFT" => Ok(()),
+        "AUTHORISED" if has_payment(invoice) => bail!("{number} has a payment or a credit against it; nothing was changed"),
+        "AUTHORISED" if approved => Ok(()),
+        "AUTHORISED" => bail!("{number} is approved; nothing was changed. Pass --approved to change it"),
+        _ => bail!("{number} has the status {status}; only a draft or an approved invoice can be changed"),
     }
 }
 
@@ -542,12 +582,39 @@ fn main() -> Result<()> {
             }
             create_draft(&xero, invoice)?;
         }
-        Cmd::Reword { id, line, description } => {
+        Cmd::Add { id, line, tax, approved } => {
+            let added = draft_lines(&line, tax.as_deref())?;
             let xero = Xero::connect()?;
             let before = fetch_invoice(&xero, &id)?;
-            if text(&before, "Type") != "ACCREC" || text(&before, "Status") != "DRAFT" {
-                bail!("{id} is not a draft sales invoice ({} {})", text(&before, "Type"), text(&before, "Status"));
+            check_editable(&before, approved)?;
+            let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
+            // Xero deletes any line left out of an update, so every line is sent back by its id.
+            let updated: Vec<Value> = lines
+                .iter()
+                .map(|source| {
+                    let mut copy = copy_line(source);
+                    copy["LineItemID"] = source["LineItemID"].clone();
+                    copy
+                })
+                .chain(added.iter().cloned())
+                .collect();
+            let update = json!({ "Invoices": [{ "InvoiceID": id, "LineAmountTypes": before["LineAmountTypes"], "LineItems": updated }] });
+            xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
+            let after = fetch_invoice(&xero, &id)?;
+            let now = after["LineItems"].as_array().cloned().unwrap_or_default();
+            let as_asked = now.len() == lines.len() + added.len()
+                && after["Status"] == before["Status"]
+                && after["LineAmountTypes"] == before["LineAmountTypes"]
+                && lines.iter().zip(&now).all(|(was, is)| retaxed_as_asked(was, is, None));
+            if !as_asked {
+                bail!("the update changed more than the new lines; check the invoice in Xero");
             }
+            print_invoice(&xero, &id)?;
+        }
+        Cmd::Reword { id, line, description, approved } => {
+            let xero = Xero::connect()?;
+            let before = fetch_invoice(&xero, &id)?;
+            check_editable(&before, approved)?;
             let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
             let index = line as usize - 1;
             if index >= lines.len() {
@@ -571,6 +638,7 @@ fn main() -> Result<()> {
             let after = fetch_invoice(&xero, &id)?;
             let now = after["LineItems"].as_array().cloned().unwrap_or_default();
             let unchanged = now.len() == lines.len()
+                && after["Status"] == before["Status"]
                 && after["Total"] == before["Total"]
                 && after["LineAmountTypes"] == before["LineAmountTypes"]
                 && lines.iter().zip(&now).enumerate().all(|(i, (was, is))| {
@@ -586,12 +654,10 @@ fn main() -> Result<()> {
             }
             print_invoice(&xero, &id)?;
         }
-        Cmd::Retax { id, line, tax } => {
+        Cmd::Retax { id, line, tax, approved } => {
             let xero = Xero::connect()?;
             let before = fetch_invoice(&xero, &id)?;
-            if text(&before, "Type") != "ACCREC" || text(&before, "Status") != "DRAFT" {
-                bail!("{id} is not a draft sales invoice ({} {})", text(&before, "Type"), text(&before, "Status"));
-            }
+            check_editable(&before, approved)?;
             let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
             let index = line as usize - 1;
             if index >= lines.len() {
@@ -612,6 +678,7 @@ fn main() -> Result<()> {
             let after = fetch_invoice(&xero, &id)?;
             let now = after["LineItems"].as_array().cloned().unwrap_or_default();
             let as_asked = now.len() == lines.len()
+                && after["Status"] == before["Status"]
                 && after["LineAmountTypes"] == before["LineAmountTypes"]
                 && lines.iter().zip(&now).enumerate().all(|(i, (was, is))| retaxed_as_asked(was, is, (i == index).then_some(tax.as_str())));
             if !as_asked {
@@ -717,7 +784,7 @@ fn main() -> Result<()> {
             let status = text(&invoice, "Status");
             let target = removal_status(status)
                 .ok_or_else(|| anyhow!("{number} has the status {status}; only a draft or an approved invoice can be removed"))?;
-            if invoice["AmountPaid"].as_f64().unwrap_or(0.0) != 0.0 || invoice["AmountCredited"].as_f64().unwrap_or(0.0) != 0.0 {
+            if has_payment(&invoice) {
                 bail!("{number} has a payment or a credit against it; remove that in Xero first");
             }
             let update = json!({ "Invoices": [{ "InvoiceID": id, "Status": target }] });
@@ -728,7 +795,7 @@ fn main() -> Result<()> {
             }
             println!("{number} is now {now}");
         }
-        Cmd::Send { id, total } => {
+        Cmd::Send { id, total, again } => {
             let expected = number(&total, "total")?;
             let xero = Xero::connect()?;
             let invoice = fetch_invoice(&xero, &id)?;
@@ -744,8 +811,8 @@ fn main() -> Result<()> {
             if text(&contact, "EmailAddress").is_empty() {
                 bail!("{} has no email address in Xero; nothing was approved or sent", text(&contact, "Name"));
             }
-            if invoice["SentToContact"].as_bool() == Some(true) {
-                bail!("{number} is already marked as sent; nothing was sent. Send it again from Xero if you mean to");
+            if invoice["SentToContact"].as_bool() == Some(true) && !again {
+                bail!("{number} is already marked as sent; nothing was sent. Pass --again to email it again");
             }
             let status = text(&invoice, "Status");
             if status != "DRAFT" && status != "AUTHORISED" {
@@ -880,6 +947,18 @@ mod tests {
         assert_eq!(removal_status("AUTHORISED"), Some("VOIDED"));
         assert_eq!(removal_status("PAID"), None);
         assert_eq!(removal_status("VOIDED"), None);
+    }
+
+    #[test]
+    fn an_approved_invoice_changes_only_on_request_and_without_payment() {
+        let invoice = |status: &str, paid: f64| json!({ "Type": "ACCREC", "Status": status, "AmountPaid": paid });
+        assert!(check_editable(&invoice("DRAFT", 0.0), false).is_ok());
+        assert!(check_editable(&invoice("AUTHORISED", 0.0), false).is_err());
+        assert!(check_editable(&invoice("AUTHORISED", 0.0), true).is_ok());
+        assert!(check_editable(&invoice("AUTHORISED", 10.0), true).is_err());
+        assert!(check_editable(&invoice("PAID", 10.0), true).is_err());
+        assert!(check_editable(&invoice("VOIDED", 0.0), true).is_err());
+        assert!(check_editable(&json!({ "Type": "ACCPAY", "Status": "DRAFT" }), true).is_err());
     }
 
     #[test]

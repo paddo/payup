@@ -69,7 +69,7 @@ enum Cmd {
         #[arg(long)]
         number: Option<String>,
     },
-    /// Add lines to the end of an invoice; nothing is sent
+    /// Add lines to the end of an invoice; nothing is sent. Unit prices follow the Prices setting that `show` prints
     Add {
         id: String,
         /// a line as four values: description, quantity, unit price, Xero account code; repeat for more
@@ -78,7 +78,7 @@ enum Cmd {
         /// the Xero tax type for the new lines, e.g. OUTPUT; each account's default applies when this is absent
         #[arg(long)]
         tax: Option<String>,
-        /// allow a change to an approved invoice that has no payment; the customer sees it on the online invoice at once
+        /// allow a change to an approved invoice that has no payment or credit; the customer sees it on the online invoice at once
         #[arg(long)]
         approved: bool,
     },
@@ -89,7 +89,7 @@ enum Cmd {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
         line: u32,
         description: String,
-        /// allow a change to an approved invoice that has no payment; the customer sees it on the online invoice at once
+        /// allow a change to an approved invoice that has no payment or credit; the customer sees it on the online invoice at once
         #[arg(long)]
         approved: bool,
     },
@@ -101,7 +101,7 @@ enum Cmd {
         line: u32,
         /// the Xero tax type, e.g. OUTPUT
         tax: String,
-        /// allow a change to an approved invoice that has no payment; the customer sees it on the online invoice at once
+        /// allow a change to an approved invoice that has no payment or credit; the customer sees it on the online invoice at once
         #[arg(long)]
         approved: bool,
     },
@@ -352,7 +352,7 @@ fn has_payment(invoice: &Value) -> bool {
 }
 
 fn check_editable(invoice: &Value, approved: bool) -> Result<()> {
-    let (kind, status, number) = (text(invoice, "Type"), text(invoice, "Status"), text(invoice, "InvoiceNumber"));
+    let (kind, status, number) = (text(invoice, "Type"), text(invoice, "Status"), shown(invoice, "InvoiceNumber"));
     if kind != "ACCREC" {
         bail!("{number} is not a sales invoice (type {kind})");
     }
@@ -403,6 +403,14 @@ fn retaxed_as_asked(was: &Value, is: &Value, tax: Option<&str>) -> bool {
     taxed && ["Description", "Quantity", "UnitAmount", "LineAmount", "AccountCode", "ItemCode", "DiscountRate", "Tracking"].into_iter().all(same)
 }
 
+// Xero can return a whole number as 18 or 18.0, which are different JSON values, so numbers are compared as f64.
+fn added_as_asked(asked: &Value, is: &Value) -> bool {
+    text(is, "Description").trim() == text(asked, "Description").trim()
+        && text(is, "AccountCode") == text(asked, "AccountCode")
+        && (asked["TaxType"].is_null() || is["TaxType"] == asked["TaxType"])
+        && ["Quantity", "UnitAmount"].into_iter().all(|key| is[key].as_f64() == asked[key].as_f64())
+}
+
 // Xero's line amount holds the tax only when the transaction's amounts are tax inclusive.
 fn before_tax(line_amount_types: &str, line: &Value) -> f64 {
     let amount = line["LineAmount"].as_f64().unwrap_or(0.0);
@@ -431,6 +439,20 @@ fn draft_lines(values: &[String], tax: Option<&str>) -> Result<Vec<Value>> {
             Ok(line)
         })
         .collect()
+}
+
+fn update_lines(xero: &Xero, before: &Value, lines: Vec<Value>) -> Result<Value> {
+    let id = text(before, "InvoiceID");
+    let update = json!({ "Invoices": [{ "InvoiceID": id, "LineAmountTypes": before["LineAmountTypes"], "LineItems": lines }] });
+    xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
+    let after = fetch_invoice(xero, id)
+        .context("Xero accepted the update, but payup could not read the invoice back; run `payup show` before you retry")?;
+    for key in ["Status", "LineAmountTypes", "CurrencyRate"] {
+        if after[key] != before[key] {
+            bail!("the update also changed {key} from {} to {}; check the invoice in Xero before you retry", before[key], after[key]);
+        }
+    }
+    Ok(after)
 }
 
 fn create_draft(xero: &Xero, invoice: Value) -> Result<()> {
@@ -598,16 +620,13 @@ fn main() -> Result<()> {
                 })
                 .chain(added.iter().cloned())
                 .collect();
-            let update = json!({ "Invoices": [{ "InvoiceID": id, "LineAmountTypes": before["LineAmountTypes"], "LineItems": updated }] });
-            xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
-            let after = fetch_invoice(&xero, &id)?;
+            let after = update_lines(&xero, &before, updated)?;
             let now = after["LineItems"].as_array().cloned().unwrap_or_default();
             let as_asked = now.len() == lines.len() + added.len()
-                && after["Status"] == before["Status"]
-                && after["LineAmountTypes"] == before["LineAmountTypes"]
-                && lines.iter().zip(&now).all(|(was, is)| retaxed_as_asked(was, is, None));
+                && lines.iter().zip(&now).all(|(was, is)| retaxed_as_asked(was, is, None))
+                && added.iter().zip(&now[lines.len()..]).all(|(asked, is)| added_as_asked(asked, is));
             if !as_asked {
-                bail!("the update changed more than the new lines; check the invoice in Xero");
+                bail!("the lines are not as expected after the update; check the invoice in Xero before you retry");
             }
             print_invoice(&xero, &id)?;
         }
@@ -633,14 +652,10 @@ fn main() -> Result<()> {
                     copy
                 })
                 .collect();
-            let update = json!({ "Invoices": [{ "InvoiceID": id, "LineAmountTypes": before["LineAmountTypes"], "LineItems": updated }] });
-            xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
-            let after = fetch_invoice(&xero, &id)?;
+            let after = update_lines(&xero, &before, updated)?;
             let now = after["LineItems"].as_array().cloned().unwrap_or_default();
             let unchanged = now.len() == lines.len()
-                && after["Status"] == before["Status"]
                 && after["Total"] == before["Total"]
-                && after["LineAmountTypes"] == before["LineAmountTypes"]
                 && lines.iter().zip(&now).enumerate().all(|(i, (was, is))| {
                     let same = |key: &str| was[key] == is[key];
                     let described = if i == index { text(is, "Description") == description } else { same("Description") };
@@ -673,13 +688,9 @@ fn main() -> Result<()> {
                     copy
                 })
                 .collect();
-            let update = json!({ "Invoices": [{ "InvoiceID": id, "LineAmountTypes": before["LineAmountTypes"], "LineItems": updated }] });
-            xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
-            let after = fetch_invoice(&xero, &id)?;
+            let after = update_lines(&xero, &before, updated)?;
             let now = after["LineItems"].as_array().cloned().unwrap_or_default();
             let as_asked = now.len() == lines.len()
-                && after["Status"] == before["Status"]
-                && after["LineAmountTypes"] == before["LineAmountTypes"]
                 && lines.iter().zip(&now).enumerate().all(|(i, (was, is))| retaxed_as_asked(was, is, (i == index).then_some(tax.as_str())));
             if !as_asked {
                 bail!("the update changed more than the tax type of line {line}; check the invoice in Xero");
@@ -832,6 +843,9 @@ fn main() -> Result<()> {
                 format!("{number} is approved but the email was not confirmed. Xero may still have sent it; check the invoice's history in Xero before you send again")
             })?;
             println!("Xero accepted the email of {number} to {} <{to}>", shown(&contact, "Name"));
+            if invoice["SentToContact"].as_bool() == Some(true) {
+                return Ok(());
+            }
             let mark = json!({ "Invoices": [{ "InvoiceID": id, "SentToContact": true }] });
             xero.post(&format!("/Invoices/{id}"), &mark)
                 .with_context(|| format!("{number} was emailed, but Xero did not mark it as sent; do not send it again"))?;
@@ -859,6 +873,15 @@ mod tests {
         assert!(!retaxed_as_asked(&was, &taxed, None));
         let repriced = json!({ "Description": "Travel", "LineAmount": 44.99, "TaxType": "OUTPUT", "TaxAmount": 4.5 });
         assert!(!retaxed_as_asked(&was, &repriced, Some("OUTPUT")));
+    }
+
+    #[test]
+    fn an_added_line_must_match_what_was_asked() {
+        let asked = json!({ "Description": "Parking", "Quantity": 1.0, "UnitAmount": 18.0, "AccountCode": "429", "TaxType": "OUTPUT" });
+        let stored = |price: Value, tax: &str| json!({ "Description": "Parking", "Quantity": 1, "UnitAmount": price, "AccountCode": "429", "TaxType": tax });
+        assert!(added_as_asked(&asked, &stored(json!(18), "OUTPUT")));
+        assert!(!added_as_asked(&asked, &stored(json!(18.01), "OUTPUT")));
+        assert!(!added_as_asked(&asked, &stored(json!(18), "INPUT")));
     }
 
     #[test]
@@ -956,6 +979,8 @@ mod tests {
         assert!(check_editable(&invoice("AUTHORISED", 0.0), false).is_err());
         assert!(check_editable(&invoice("AUTHORISED", 0.0), true).is_ok());
         assert!(check_editable(&invoice("AUTHORISED", 10.0), true).is_err());
+        let credited = json!({ "Type": "ACCREC", "Status": "AUTHORISED", "AmountPaid": 0.0, "AmountCredited": 10.0 });
+        assert!(check_editable(&credited, true).is_err());
         assert!(check_editable(&invoice("PAID", 10.0), true).is_err());
         assert!(check_editable(&invoice("VOIDED", 0.0), true).is_err());
         assert!(check_editable(&json!({ "Type": "ACCPAY", "Status": "DRAFT" }), true).is_err());

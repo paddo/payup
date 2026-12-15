@@ -65,11 +65,12 @@ Run `payup <command> --help` for the details.
 
 - `draft`, `clone`, `add`, `reword`, `retax` and `attach` send nothing.
 - `add`, `reword` and `retax` change a draft. With `--approved` they also change an approved invoice that has no payment or credit. The customer sees that change on the online invoice at once, but Xero does not email them; use `send --again` for that.
+- `add` reads its unit prices with the invoice's own `Prices` setting, which `payup show` prints.
 - `attach` refuses an invoice that is not a draft, because the customer can open an attachment on the online invoice at once.
 - `--line` takes four values: description, quantity, unit price, account code. Repeat it for more lines.
 - The account code is your Xero account for that line, so one invoice can mix income and a recovered expense.
 - `--prices` says whether the unit prices include tax (`inclusive`, `exclusive` or `no-tax`).
-- `--tax` sets one Xero tax type, for example `OUTPUT`, on every line. Without it each line takes the default tax of its account, which can be wrong for an expense account on a sales invoice. `payup show` prints the tax type of each line.
+- `--tax` sets one Xero tax type, for example `OUTPUT`, on every line of the command. Without it each line takes the default tax of its account, which can be wrong for an expense account on a sales invoice. `payup show` prints the tax type of each line.
 - Xero calculates every amount. payup prints the subtotal, tax and total that Xero returns.
 - `spent` lists each spend-money line that is coded to the account, from the `--from` date: date, contact, amount before tax, tax, Xero's line amount with Inclusive, Exclusive or NoTax in brackets, currency and description. It does not know which lines you have already invoiced; pick the date for that.
 - `rename` takes the contact id or the contact's exact name. It refuses a search that finds the contact only through part of a name, a person's name or an email address.

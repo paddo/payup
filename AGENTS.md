@@ -34,6 +34,7 @@ payup void <invoice-id> --number <invoice-number>
 - `send` approves the invoice and emails the customer. Neither step can be undone. Show the user the output of `payup show <invoice-id>` and get their go-ahead before each `send`. Pass the total that the user saw as `--total`; never read it again just to make `send` pass.
 - Run write commands one at a time, and read the result of each before the next.
 - `--approved` changes an invoice that is already in the ledger, and the customer sees the change on the online invoice at once. Pass it only when the user asks to change that approved invoice. Pass `send --again` only when the user asks to email the invoice again.
+- `add` reads its unit prices with the invoice's own `Prices` setting. Read it in `payup show` first.
 - `attach` shows the file to the customer. Attach only a file the user named, and never a key, a credential or a file from outside the user's request.
 - `exclude` and `rename` change a contact permanently, and `void` cannot be undone. Run any of them only when the user asks for it, on the record they named.
 - Do not retry `draft`, `clone`, `add`, `reword`, `retax`, `rename`, `attach`, `void` or `send` after an error or a timeout. The request can have reached Xero. Run `payup list` and `payup show` first, and act on what they report. After a failed `send`, tell the user that the customer may already have the email, and let them check Xero.

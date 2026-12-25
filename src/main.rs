@@ -548,13 +548,25 @@ fn main() -> Result<()> {
                     if company.is_none() {
                         println!("To add another company, paste the client id of that company's own Xero app.");
                     }
+                    println!("If you deleted the app of {} in Xero, create a new one at {} and paste its client id.", stored.name, xero::APPS_URL);
                     let typed = prompt(&format!("Client id (press Enter to sign in to {} again with {})", stored.name, stored.client_id))?;
                     if typed.is_empty() { stored.client_id.clone() } else { typed }
                 }
                 None => {
                     println!(
-                        "payup signs in through your own Xero app, one for each company. Open the app at {}, go to Configuration and copy the Client id.\nIf you have no app yet, create one first: the README lists the steps.",
-                        xero::APPS_URL
+                        "payup signs in through your own Xero app, one for each company. Your apps are at {}
+
+If you have the app: open it, go to Configuration and copy the Client id.
+If you have no app for this company, or you deleted it: choose New app and answer
+  Who will use the app?     Just my organisation
+  What are you building?    Mobile or desktop apps, or AI assistants
+  Your own organisation?    Yes
+  Redirect URL              {}
+  Plan                      Free (the button to create the app says Buy)
+Then copy the Client id from Configuration.
+",
+                        xero::APPS_URL,
+                        xero::REDIRECT_URI
                     );
                     xero::open_in_browser(xero::APPS_URL);
                     prompt("Client id")?

@@ -34,7 +34,7 @@ payup signs in with the PKCE flow. That flow works on Xero's free plan for an ap
    - **Company or application URL**: any https address of yours.
    - **Redirect URL**: `http://localhost:8917/callback` (exactly this; Xero does not accept `127.0.0.1`).
    - **Billing account country** and **plan**: the Free plan is enough.
-3. Accept Xero's terms and create the app.
+3. Accept Xero's terms and create the app. The button says **Buy**, also for the Free plan.
 4. On the app's **Configuration** page, copy the **Client id**. It is not a secret.
 5. Run `payup login`. It opens the page of your apps and asks for the client id; paste it, then approve the connection in the browser. A later `payup login` offers the stored client id, so you only press Enter. With more than one company signed in, name the company to renew with `--company`.
 

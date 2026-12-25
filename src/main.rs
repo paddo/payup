@@ -9,14 +9,19 @@ use xero::Xero;
 #[derive(Parser)]
 #[command(about = "Xero sales invoices from the command line: draft, review, approve and email")]
 struct Cli {
+    /// the company to work in: its exact name or its id, as `companies` prints them; required when more than one is signed in
+    #[arg(long, global = true)]
+    company: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Sign in through the browser once; stores a refresh token in ~/.config/payup/credentials.json
+    /// Sign in to one company through the browser; stores a refresh token in ~/.config/payup/credentials.json
     Login,
+    /// List the companies that are signed in; prints name and id
+    Companies,
     /// Search contacts by name or email; prints name, email and contact id
     Contacts { search: String },
     /// Stop Xero emailing invoices to one of a contact's extra people
@@ -50,6 +55,9 @@ enum Cmd {
         /// due date, YYYY-MM-DD
         #[arg(long)]
         due: String,
+        /// invoice date, YYYY-MM-DD; today when this is absent
+        #[arg(long)]
+        date: Option<String>,
         #[arg(long)]
         reference: Option<String>,
         /// invoice number, e.g. ACME-012; Xero generates one when this is absent
@@ -62,6 +70,9 @@ enum Cmd {
         /// due date of the new invoice, YYYY-MM-DD
         #[arg(long)]
         due: String,
+        /// invoice date, YYYY-MM-DD; today when this is absent
+        #[arg(long)]
+        date: Option<String>,
         /// replaces the copied reference
         #[arg(long)]
         reference: Option<String>,
@@ -105,6 +116,34 @@ enum Cmd {
         #[arg(long)]
         approved: bool,
     },
+    /// Remove one line of an invoice
+    Remove {
+        id: String,
+        /// the line to remove, counted from 1 as `show` prints them
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        line: u32,
+        /// allow a change to an approved invoice that has no payment or credit; the customer sees it on the online invoice at once
+        #[arg(long)]
+        approved: bool,
+    },
+    /// Change the dates, reference or number of an invoice; pass at least one of them
+    Edit {
+        id: String,
+        /// new invoice date, YYYY-MM-DD
+        #[arg(long, required_unless_present_any = ["due", "reference", "number"])]
+        date: Option<String>,
+        /// new due date, YYYY-MM-DD
+        #[arg(long)]
+        due: Option<String>,
+        #[arg(long)]
+        reference: Option<String>,
+        /// new invoice number
+        #[arg(long)]
+        number: Option<String>,
+        /// allow a change to an approved invoice that has no payment or credit; the customer sees it on the online invoice at once
+        #[arg(long)]
+        approved: bool,
+    },
     /// Attach files to an invoice; the customer sees them on the online invoice
     Attach {
         id: String,
@@ -115,9 +154,22 @@ enum Cmd {
     List {
         #[arg(long, value_enum)]
         status: Option<Status>,
+        /// only this contact: a contact id, or a search that matches exactly one active contact
+        #[arg(long)]
+        contact: Option<String>,
+        /// only approved, unpaid invoices that were due before this date, YYYY-MM-DD
+        #[arg(long, conflicts_with = "status")]
+        due_before: Option<String>,
+        /// every invoice, not only the first 100
+        #[arg(long)]
+        all: bool,
     },
     /// Show one invoice by id
     Show { id: String },
+    /// Print what Xero recorded about an invoice: changes, approvals, emails; times are UTC
+    History { id: String },
+    /// Save an invoice as the PDF that Xero makes; an existing file is not replaced
+    Pdf { id: String, file: PathBuf },
     /// List the spend-money lines coded to one account, oldest first
     Spent {
         /// the Xero account code that holds the costs, e.g. 429
@@ -225,6 +277,11 @@ fn iso_date(s: &str) -> Result<()> {
     Ok(())
 }
 
+// The date must have passed iso_date: it goes into a Xero filter expression.
+fn filter_date(s: &str) -> String {
+    format!("DateTime({}, {}, {})", &s[..4], &s[5..7], &s[8..])
+}
+
 // Xero emails the contact's primary address and each contact person marked IncludeInEmails.
 fn recipients(contact: &Value) -> Vec<String> {
     let mut all = vec![shown(contact, "EmailAddress")];
@@ -307,6 +364,7 @@ fn date<'a>(invoice: &'a Value, key: &str) -> &'a str {
 fn print_invoice(xero: &Xero, id: &str) -> Result<()> {
     let invoice = &fetch_invoice(xero, id)?;
     let contact = &fetch_contact(xero, text(&invoice["Contact"], "ContactID"))?;
+    println!("Company    {}", xero.company);
     println!("Invoice    {}", shown(invoice, "InvoiceNumber"));
     println!("Id         {}", text(invoice, "InvoiceID"));
     println!("Type       {}", text(invoice, "Type"));
@@ -335,6 +393,7 @@ fn print_invoice(xero: &Xero, id: &str) -> Result<()> {
     println!("Subtotal   {}", invoice["SubTotal"]);
     println!("Tax        {}", invoice["TotalTax"]);
     println!("Total      {} {}", invoice["Total"], text(invoice, "CurrencyCode"));
+    println!("Owing      {}", invoice["AmountDue"]);
     Ok(())
 }
 
@@ -403,6 +462,13 @@ fn retaxed_as_asked(was: &Value, is: &Value, tax: Option<&str>) -> bool {
     taxed && ["Description", "Quantity", "UnitAmount", "LineAmount", "AccountCode", "ItemCode", "DiscountRate", "Tracking"].into_iter().all(same)
 }
 
+fn edited_as_asked(was: &Value, is: &Value, update: &Value) -> bool {
+    let kept = |key: &str| update[key].is_null();
+    ["Date", "DueDate"].into_iter().all(|key| date(is, key) == if kept(key) { date(was, key) } else { text(update, key) })
+        && ["Reference", "InvoiceNumber"].into_iter().all(|key| text(is, key) == if kept(key) { text(was, key) } else { text(update, key) })
+        && ["Status", "LineAmountTypes", "LineItems", "Total"].into_iter().all(|key| was[key] == is[key])
+}
+
 // Xero can return a whole number as 18 or 18.0, which are different JSON values, so numbers are compared as f64.
 fn added_as_asked(asked: &Value, is: &Value) -> bool {
     text(is, "Description").trim() == text(asked, "Description").trim()
@@ -467,32 +533,48 @@ fn create_draft(xero: &Xero, invoice: Value) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    let Cli { company, cmd } = Cli::parse();
+    // clap keeps only the last value of a global option given both before and after the subcommand.
+    let named = std::env::args_os().filter(|a| a == "--company" || a.to_string_lossy().starts_with("--company=")).count();
+    if named > 1 {
+        bail!("--company was given {named} times; pass it once");
+    }
+    let company = company.as_deref();
+    match cmd {
         Cmd::Login => {
-            let client_id = match xero::stored_client_id() {
+            let renewed = xero::company_to_renew(company)?;
+            let client_id = match &renewed {
                 Some(stored) => {
-                    let typed = prompt(&format!("Client id (press Enter to keep {stored})"))?;
-                    if typed.is_empty() { stored } else { typed }
+                    if company.is_none() {
+                        println!("To add another company, paste the client id of that company's own Xero app.");
+                    }
+                    let typed = prompt(&format!("Client id (press Enter to sign in to {} again with {})", stored.name, stored.client_id))?;
+                    if typed.is_empty() { stored.client_id.clone() } else { typed }
                 }
                 None => {
                     println!(
-                        "payup signs in through your own Xero app. Open the app at {}, go to Configuration and copy the Client id.\nIf you have no app yet, create one first: the README lists the steps.",
+                        "payup signs in through your own Xero app, one for each company. Open the app at {}, go to Configuration and copy the Client id.\nIf you have no app yet, create one first: the README lists the steps.",
                         xero::APPS_URL
                     );
                     xero::open_in_browser(xero::APPS_URL);
                     prompt("Client id")?
                 }
             };
-            let organisation = xero::login(&client_id)?;
+            let organisation = xero::login(&client_id, renewed.as_ref().filter(|_| company.is_some()))?;
             println!("Signed in to {organisation}");
         }
+        Cmd::Companies => {
+            for company in xero::companies()? {
+                println!("{}  {}", company.name, company.tenant_id);
+            }
+        }
         Cmd::Contacts { search } => {
-            for contact in search_contacts(&Xero::connect()?, &search)? {
+            for contact in search_contacts(&Xero::connect(company)?, &search)? {
                 println!("{}  {}", shown(&contact, "ContactStatus"), contact_line(&contact));
             }
         }
         Cmd::Exclude { contact, email } => {
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let id = text(&resolve_contact(&xero, &contact)?, "ContactID").to_string();
             // A search result can leave out contact persons; the full record comes from the id.
             let before = fetch_contact(&xero, &id)?;
@@ -528,7 +610,7 @@ fn main() -> Result<()> {
             println!("{} now emails: {}", text(&after, "Name"), recipients(&after).join(", "));
         }
         Cmd::Rename { contact, name } => {
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let before = resolve_contact(&xero, &contact)?;
             // The search also matches on email addresses and people's names, so a name must match in full.
             if !is_uuid(&contact) && !is_named(&before, &contact) {
@@ -548,10 +630,11 @@ fn main() -> Result<()> {
             }
             println!("{} is now {}  {id}", text(&before, "Name"), text(&after, "Name"));
         }
-        Cmd::Draft { to, line, prices, tax, due, reference, number: invoice_number } => {
+        Cmd::Draft { to, line, prices, tax, due, date, reference, number: invoice_number } => {
             iso_date(&due)?;
+            date.as_deref().map(iso_date).transpose()?;
             let lines = draft_lines(&line, tax.as_deref())?;
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let contact = resolve_contact(&xero, &to)?;
             let mut invoice = json!({
                 "Type": "ACCREC",
@@ -564,14 +647,18 @@ fn main() -> Result<()> {
             if let Some(reference) = reference {
                 invoice["Reference"] = json!(reference);
             }
+            if let Some(date) = date {
+                invoice["Date"] = json!(date);
+            }
             if let Some(invoice_number) = invoice_number {
                 invoice["InvoiceNumber"] = json!(invoice_number);
             }
             create_draft(&xero, invoice)?;
         }
-        Cmd::Clone { id, due, reference, number: invoice_number } => {
+        Cmd::Clone { id, due, date, reference, number: invoice_number } => {
             iso_date(&due)?;
-            let xero = Xero::connect()?;
+            date.as_deref().map(iso_date).transpose()?;
+            let xero = Xero::connect(company)?;
             let source = fetch_invoice(&xero, &id)?;
             if text(&source, "Type") != "ACCREC" {
                 bail!("{id} is not a sales invoice (type {})", text(&source, "Type"));
@@ -599,6 +686,9 @@ fn main() -> Result<()> {
                 None if !source["Reference"].is_null() => invoice["Reference"] = source["Reference"].clone(),
                 None => {}
             }
+            if let Some(date) = date {
+                invoice["Date"] = json!(date);
+            }
             if let Some(invoice_number) = invoice_number {
                 invoice["InvoiceNumber"] = json!(invoice_number);
             }
@@ -606,7 +696,7 @@ fn main() -> Result<()> {
         }
         Cmd::Add { id, line, tax, approved } => {
             let added = draft_lines(&line, tax.as_deref())?;
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let before = fetch_invoice(&xero, &id)?;
             check_editable(&before, approved)?;
             let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
@@ -631,7 +721,7 @@ fn main() -> Result<()> {
             print_invoice(&xero, &id)?;
         }
         Cmd::Reword { id, line, description, approved } => {
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let before = fetch_invoice(&xero, &id)?;
             check_editable(&before, approved)?;
             let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
@@ -670,7 +760,7 @@ fn main() -> Result<()> {
             print_invoice(&xero, &id)?;
         }
         Cmd::Retax { id, line, tax, approved } => {
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let before = fetch_invoice(&xero, &id)?;
             check_editable(&before, approved)?;
             let lines = before["LineItems"].as_array().cloned().unwrap_or_default();
@@ -697,6 +787,66 @@ fn main() -> Result<()> {
             }
             print_invoice(&xero, &id)?;
         }
+        Cmd::Remove { id, line, approved } => {
+            let xero = Xero::connect(company)?;
+            let before = fetch_invoice(&xero, &id)?;
+            check_editable(&before, approved)?;
+            let mut lines = before["LineItems"].as_array().cloned().unwrap_or_default();
+            let index = line as usize - 1;
+            if index >= lines.len() {
+                bail!("{} has {} lines", text(&before, "InvoiceNumber"), lines.len());
+            }
+            if lines.len() == 1 {
+                bail!("line 1 is the only line of {}; use `payup void` to remove the invoice", text(&before, "InvoiceNumber"));
+            }
+            let removed = lines.remove(index);
+            // Xero deletes any line left out of an update, so every line to keep is sent back by its id.
+            let updated: Vec<Value> = lines
+                .iter()
+                .map(|source| {
+                    let mut copy = copy_line(source);
+                    copy["LineItemID"] = source["LineItemID"].clone();
+                    copy
+                })
+                .collect();
+            let after = update_lines(&xero, &before, updated)?;
+            let now = after["LineItems"].as_array().cloned().unwrap_or_default();
+            if now.len() != lines.len() || !lines.iter().zip(&now).all(|(was, is)| retaxed_as_asked(was, is, None)) {
+                bail!("the lines are not as expected after the update; check the invoice in Xero before you retry");
+            }
+            println!("Removed    {line}. {}", shown(&removed, "Description"));
+            print_invoice(&xero, &id)?;
+        }
+        Cmd::Edit { id, date: invoice_date, due, reference, number: invoice_number, approved } => {
+            for day in [&invoice_date, &due].into_iter().flatten() {
+                iso_date(day)?;
+            }
+            if invoice_number.as_deref().is_some_and(|n| n.trim().is_empty()) {
+                bail!("the invoice number is empty");
+            }
+            let xero = Xero::connect(company)?;
+            let before = fetch_invoice(&xero, &id)?;
+            check_editable(&before, approved)?;
+            let mut update = json!({ "InvoiceID": id });
+            for (key, value) in [("Date", &invoice_date), ("DueDate", &due), ("Reference", &reference), ("InvoiceNumber", &invoice_number)] {
+                if let Some(value) = value {
+                    update[key] = json!(value.trim());
+                }
+            }
+            xero.post(&format!("/Invoices/{id}?unitdp=4"), &json!({ "Invoices": [update] }))?;
+            let after = fetch_invoice(&xero, &id)
+                .context("Xero accepted the update, but payup could not read the invoice back; run `payup show` before you retry")?;
+            if !edited_as_asked(&before, &after, &update) {
+                bail!("the invoice is not as expected after the update; check it in Xero before you retry");
+            }
+            if after["CurrencyRate"] != before["CurrencyRate"] {
+                if invoice_date.is_none() {
+                    bail!("the update also changed CurrencyRate from {} to {}; check the invoice in Xero before you retry", before["CurrencyRate"], after["CurrencyRate"]);
+                }
+                eprintln!("The exchange rate changed from {} to {}", before["CurrencyRate"], after["CurrencyRate"]);
+            }
+            print_invoice(&xero, &id)?;
+        }
         Cmd::Attach { id, file } => {
             let files = file
                 .iter()
@@ -713,7 +863,7 @@ fn main() -> Result<()> {
                     Ok((name.to_string(), bytes))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let invoice = fetch_invoice(&xero, &id)?;
             // The customer can open an attachment on the online invoice at once, so only a draft takes one.
             if text(&invoice, "Type") != "ACCREC" || text(&invoice, "Status") != "DRAFT" {
@@ -724,39 +874,83 @@ fn main() -> Result<()> {
                 println!("Attached {name}");
             }
         }
-        Cmd::List { status } => {
-            let mut query = vec![("where", "Type==\"ACCREC\""), ("order", "UpdatedDateUTC DESC"), ("page", "1")];
-            if let Some(status) = &status {
-                query.push(("Statuses", status.code()));
+        Cmd::List { status, contact, due_before, all } => {
+            let mut filter = String::from("Type==\"ACCREC\"");
+            if let Some(day) = &due_before {
+                iso_date(day)?;
+                filter += &format!(" AND Status==\"AUTHORISED\" AND DueDate<{}", filter_date(day));
             }
-            let found = Xero::connect()?.get("/Invoices", &query)?;
-            let invoices = found["Invoices"].as_array().cloned().unwrap_or_default();
-            if invoices.len() >= 100 {
-                eprintln!("Showing the first page only; narrow it with --status");
+            let xero = Xero::connect(company)?;
+            let contact_id = match contact {
+                Some(contact) => Some(text(&resolve_contact(&xero, &contact)?, "ContactID").to_string()),
+                None => None,
+            };
+            for page in 1.. {
+                let page = page.to_string();
+                let mut query = vec![("where", filter.as_str()), ("order", "UpdatedDateUTC DESC"), ("page", page.as_str())];
+                if let Some(status) = &status {
+                    query.push(("Statuses", status.code()));
+                }
+                if let Some(id) = &contact_id {
+                    query.push(("ContactIDs", id));
+                }
+                let found = xero.get("/Invoices", &query)?;
+                let invoices = found["Invoices"].as_array().cloned().unwrap_or_default();
+                for invoice in &invoices {
+                    println!(
+                        "{}  {}  {}  due {}  {}  {} {}  owing {}  {}",
+                        shown(invoice, "InvoiceNumber"),
+                        text(invoice, "Status"),
+                        date(invoice, "Date"),
+                        date(invoice, "DueDate"),
+                        shown(&invoice["Contact"], "Name"),
+                        invoice["Total"],
+                        text(invoice, "CurrencyCode"),
+                        invoice["AmountDue"],
+                        text(invoice, "InvoiceID")
+                    );
+                }
+                if invoices.len() < 100 {
+                    break;
+                }
+                if !all {
+                    eprintln!("Showing the first page only; pass --all, or narrow it with --status, --contact or --due-before");
+                    break;
+                }
             }
-            for invoice in &invoices {
+        }
+        Cmd::Show { id } => print_invoice(&Xero::connect(company)?, &id)?,
+        Cmd::History { id } => {
+            if !is_uuid(&id) {
+                bail!("{id} is not an invoice id; take the id from `payup list`");
+            }
+            let found = Xero::connect(company)?.get(&format!("/Invoices/{id}/History"), &[])?;
+            for record in found["HistoryRecords"].as_array().into_iter().flatten() {
                 println!(
-                    "{}  {}  {}  {}  {} {}  {}",
-                    shown(invoice, "InvoiceNumber"),
-                    text(invoice, "Status"),
-                    date(invoice, "Date"),
-                    shown(&invoice["Contact"], "Name"),
-                    invoice["Total"],
-                    text(invoice, "CurrencyCode"),
-                    text(invoice, "InvoiceID")
+                    "{}  {}  {}  {}",
+                    shown(record, "DateUTCString"),
+                    shown(record, "User"),
+                    shown(record, "Changes"),
+                    shown(record, "Details")
                 );
             }
         }
-        Cmd::Show { id } => print_invoice(&Xero::connect()?, &id)?,
+        Cmd::Pdf { id, file } => {
+            if !is_uuid(&id) {
+                bail!("{id} is not an invoice id; take the id from `payup list`");
+            }
+            let bytes = Xero::connect(company)?.pdf(&id)?;
+            let mut target = std::fs::File::create_new(&file).with_context(|| format!("creating {}", file.display()))?;
+            if let Err(e) = target.write_all(&bytes) {
+                let _ = std::fs::remove_file(&file);
+                return Err(e).with_context(|| format!("writing {}", file.display()));
+            }
+            println!("Saved {}", file.display());
+        }
         Cmd::Spent { account, from } => {
             iso_date(&from)?;
-            let filter = format!(
-                "Type==\"SPEND\" AND Status==\"AUTHORISED\" AND Date>=DateTime({}, {}, {})",
-                &from[..4],
-                &from[5..7],
-                &from[8..]
-            );
-            let xero = Xero::connect()?;
+            let filter = format!("Type==\"SPEND\" AND Status==\"AUTHORISED\" AND Date>={}", filter_date(&from));
+            let xero = Xero::connect(company)?;
             for page in 1.. {
                 let page = page.to_string();
                 let found = xero.get("/BankTransactions", &[("where", filter.as_str()), ("order", "Date"), ("page", page.as_str())])?;
@@ -783,7 +977,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Void { id, number: expected } => {
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let invoice = fetch_invoice(&xero, &id)?;
             let number = text(&invoice, "InvoiceNumber");
             if text(&invoice, "Type") != "ACCREC" {
@@ -808,7 +1002,7 @@ fn main() -> Result<()> {
         }
         Cmd::Send { id, total, again } => {
             let expected = number(&total, "total")?;
-            let xero = Xero::connect()?;
+            let xero = Xero::connect(company)?;
             let invoice = fetch_invoice(&xero, &id)?;
             if !same_amount(invoice["Total"].as_f64(), expected) {
                 bail!("the invoice total is {}, not {total}; nothing was approved or sent. Run `payup show` again", invoice["Total"]);
@@ -830,7 +1024,7 @@ fn main() -> Result<()> {
                 bail!("{id} has the status {status}; only a DRAFT or AUTHORISED invoice can be sent");
             }
             let to = recipients(&contact).join(", ");
-            println!("Sending {number}, total {} {}, to {} <{to}>", invoice["Total"], text(&invoice, "CurrencyCode"), shown(&contact, "Name"));
+            println!("Sending {number} from {}, total {} {}, to {} <{to}>", xero.company, invoice["Total"], text(&invoice, "CurrencyCode"), shown(&contact, "Name"));
             if status == "DRAFT" {
                 let update = json!({ "Invoices": [{ "InvoiceID": id, "Status": "AUTHORISED" }] });
                 let updated = xero.post(&format!("/Invoices/{id}?unitdp=4"), &update)?;
@@ -882,6 +1076,25 @@ mod tests {
         assert!(added_as_asked(&asked, &stored(json!(18), "OUTPUT")));
         assert!(!added_as_asked(&asked, &stored(json!(18.01), "OUTPUT")));
         assert!(!added_as_asked(&asked, &stored(json!(18), "INPUT")));
+    }
+
+    #[test]
+    fn an_edit_changes_only_the_fields_asked_for() {
+        let invoice = |due: &str, reference: &str, total: f64| {
+            json!({ "DateString": "2027-01-01T00:00:00", "DueDateString": format!("{due}T00:00:00"), "Reference": reference, "InvoiceNumber": "ACME-012", "Status": "DRAFT", "Total": total })
+        };
+        let was = invoice("2027-01-31", "PO 1", 100.0);
+        let update = json!({ "DueDate": "2027-02-28" });
+        assert!(edited_as_asked(&was, &invoice("2027-02-28", "PO 1", 100.0), &update));
+        assert!(!edited_as_asked(&was, &was, &update));
+        assert!(!edited_as_asked(&was, &invoice("2027-02-28", "", 100.0), &update));
+        assert!(!edited_as_asked(&was, &invoice("2027-02-28", "PO 1", 99.0), &update));
+    }
+
+    #[test]
+    fn an_edit_needs_at_least_one_field() {
+        assert!(Cli::try_parse_from(["payup", "edit", "some-id"]).is_err());
+        assert!(Cli::try_parse_from(["payup", "edit", "some-id", "--due", "2027-02-28"]).is_ok());
     }
 
     #[test]

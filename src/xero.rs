@@ -26,12 +26,19 @@ const LISTEN: &str = "127.0.0.1:8917";
 
 #[derive(Serialize, Deserialize)]
 struct Credentials {
-    client_id: String,
-    tenant_id: String,
+    companies: Vec<Company>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Company {
+    pub name: String,
+    pub client_id: String,
+    pub tenant_id: String,
     refresh_token: String,
 }
 
 pub struct Xero {
+    pub company: String,
     http: Client,
     token: String,
     tenant_id: String,
@@ -49,9 +56,6 @@ fn credentials_path() -> Result<PathBuf> {
 fn write_credentials(credentials: &Credentials) -> Result<()> {
     let path = credentials_path()?;
     let dir = path.parent().expect("credentials path has a parent");
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("securing {}", dir.display()))?;
     let tmp = dir.join(format!("credentials.{}.tmp", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new()
@@ -71,20 +75,88 @@ fn write_credentials(credentials: &Credentials) -> Result<()> {
     result
 }
 
-fn read_credentials() -> Result<Credentials> {
+// Xero replaces the refresh token on each use. The lock makes a second payup process wait, so that
+// it reads the token this one stores and not the one this one spends.
+fn lock_credentials() -> Result<fs::File> {
+    let path = credentials_path()?.with_file_name("lock");
+    let dir = path.parent().expect("lock path has a parent");
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("securing {}", dir.display()))?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    lock.lock().with_context(|| format!("locking {}", path.display()))?;
+    Ok(lock)
+}
+
+fn read_file() -> Result<Option<Vec<u8>>> {
     let path = credentials_path()?;
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}; run `payup login` again", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            bail!("not signed in; run `payup login`")
-        }
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
-pub fn stored_client_id() -> Option<String> {
-    read_credentials().ok().map(|credentials| credentials.client_id)
+/// The companies that are signed in.
+pub fn companies() -> Result<Vec<Company>> {
+    let companies = stored_companies()?;
+    if companies.is_empty() {
+        bail!("not signed in; run `payup login`");
+    }
+    Ok(companies)
+}
+
+fn stored_companies() -> Result<Vec<Company>> {
+    match read_file()? {
+        Some(bytes) => parse_companies(&bytes)
+            .with_context(|| format!("{} is damaged; correct it, or delete it and sign in to every company again", credentials_path().unwrap_or_default().display())),
+        None => Ok(Vec::new()),
+    }
+}
+
+// A file from before payup supported several companies holds one sign-in without a company name, so
+// a new sign-in replaces it. Any other file that does not parse can still hold good sign-ins.
+fn parse_companies(bytes: &[u8]) -> Result<Vec<Company>> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    if value.get("companies").is_none() && ["client_id", "tenant_id", "refresh_token"].iter().all(|key| value[key].is_string()) {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_value::<Credentials>(value)?.companies)
+}
+
+// A search by name gives a plausible result in the wrong company, so payup never picks one of several.
+fn select(companies: &[Company], wanted: Option<&str>) -> Result<usize> {
+    let listed = || companies.iter().map(|c| format!("{}  {}", c.name, c.tenant_id)).collect::<Vec<_>>().join("\n");
+    let Some(wanted) = wanted else {
+        return match companies.len() {
+            0 => bail!("not signed in; run `payup login`"),
+            1 => Ok(0),
+            n => bail!("{n} companies are signed in; pass --company with one of these names or ids:\n{}", listed()),
+        };
+    };
+    let matches: Vec<usize> = (0..companies.len())
+        .filter(|&i| companies[i].tenant_id == wanted || companies[i].name.to_lowercase() == wanted.to_lowercase())
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(*one),
+        [] => bail!("no signed-in company is named \"{wanted}\"; the signed-in companies are:\n{}", listed()),
+        _ => bail!("more than one signed-in company is named \"{wanted}\"; pass its id:\n{}", listed()),
+    }
+}
+
+/// The company that a new sign-in renews: the one named, or the only one there is.
+pub fn company_to_renew(wanted: Option<&str>) -> Result<Option<Company>> {
+    let mut companies = stored_companies()?;
+    if wanted.is_none() && companies.len() != 1 {
+        return Ok(None);
+    }
+    let index = select(&companies, wanted)?;
+    Ok(Some(companies.swap_remove(index)))
 }
 
 pub fn open_in_browser(url: &str) {
@@ -191,15 +263,17 @@ fn tenant(http: &Client, access_token: &str) -> Result<(String, String)> {
     match organisations.as_slice() {
         [one] => {
             let id = one["tenantId"].as_str().ok_or_else(|| anyhow!("the Xero connection has no tenantId"))?;
-            Ok((id.to_string(), one["tenantName"].as_str().unwrap_or(id).to_string()))
+            let name = one["tenantName"].as_str().unwrap_or(id);
+            Ok((id.to_string(), name.chars().filter(|c| !c.is_control()).collect()))
         }
         [] => bail!("the sign-in connected no organisation"),
-        many => bail!("the sign-in connected {} organisations; payup works with one", many.len()),
+        many => bail!("the sign-in connected {} organisations; payup needs a separate Xero app for each company", many.len()),
     }
 }
 
-/// Signs in through the browser with the PKCE flow, then stores the refresh token and tenant id.
-pub fn login(client_id: &str) -> Result<String> {
+/// Signs in through the browser with the PKCE flow, then stores the company or replaces its sign-in.
+/// With `expected`, a sign-in to any other company is refused.
+pub fn login(client_id: &str, expected: Option<&Company>) -> Result<String> {
     let http = http_client()?;
     let verifier = random_token()?;
     let state = random_token()?;
@@ -232,43 +306,43 @@ pub fn login(client_id: &str) -> Result<String> {
         "Xero token request",
     )?;
     let (tenant_id, tenant_name) = tenant(&http, &tokens.access)?;
-    write_credentials(&Credentials {
+    if let Some(expected) = expected.filter(|c| c.tenant_id != tenant_id) {
+        bail!("the sign-in connected {tenant_name}, not {}; nothing was stored. To add {tenant_name}, run `payup login` without --company", expected.name);
+    }
+    let _lock = lock_credentials()?;
+    let mut companies = stored_companies()?;
+    companies.retain(|c| c.tenant_id != tenant_id);
+    companies.push(Company {
+        name: tenant_name.clone(),
         client_id: client_id.to_string(),
         tenant_id,
         refresh_token: tokens.refresh,
-    })?;
+    });
+    write_credentials(&Credentials { companies })?;
     Ok(tenant_name)
 }
 
 impl Xero {
-    pub fn connect() -> Result<Self> {
-        // Xero replaces the refresh token on each use. The lock makes a second payup process wait,
-        // so that it reads the token this one stores and not the one this one spends.
-        let lock_path = credentials_path()?.with_file_name("lock");
-        let lock = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .ok();
-        if let Some(lock) = &lock {
-            lock.lock().with_context(|| format!("locking {}", lock_path.display()))?;
-        }
-        let mut credentials = read_credentials()?;
+    pub fn connect(company: Option<&str>) -> Result<Self> {
+        let _lock = lock_credentials()?;
+        let mut companies = companies()?;
+        let index = select(&companies, company)?;
         let http = http_client()?;
         let tokens = request_tokens(
             &http,
             &[
                 ("grant_type", "refresh_token"),
-                ("client_id", &credentials.client_id),
-                ("refresh_token", &credentials.refresh_token),
+                ("client_id", &companies[index].client_id),
+                ("refresh_token", &companies[index].refresh_token),
             ],
-            "Xero token refresh (if this persists, run `payup login` again)",
-        )?;
+            "Xero token refresh",
+        )
+        .with_context(|| format!("signing in to {} failed; if this persists, run `payup login --company {}`", companies[index].name, companies[index].tenant_id))?;
         // Xero replaces the refresh token on each use, so the new one MUST be stored before any call.
-        credentials.refresh_token = tokens.refresh;
-        write_credentials(&credentials)?;
-        Ok(Self { http, token: tokens.access, tenant_id: credentials.tenant_id })
+        companies[index].refresh_token = tokens.refresh;
+        let (company, tenant_id) = (companies[index].name.clone(), companies[index].tenant_id.clone());
+        write_credentials(&Credentials { companies })?;
+        Ok(Self { company, http, token: tokens.access, tenant_id })
     }
 
     fn request(&self, builder: RequestBuilder) -> RequestBuilder {
@@ -284,6 +358,26 @@ impl Xero {
             .send()
             .with_context(|| format!("GET {path}"))?;
         Ok(serde_json::from_str(&body_of(response, &format!("GET {path}"))?)?)
+    }
+
+    pub fn pdf(&self, invoice_id: &str) -> Result<Vec<u8>> {
+        let response = self
+            .http
+            .get(format!("{API}/Invoices/{invoice_id}"))
+            .bearer_auth(&self.token)
+            .header("xero-tenant-id", &self.tenant_id)
+            .header("Accept", "application/pdf")
+            .send()
+            .context("downloading the PDF")?;
+        let status = response.status();
+        let bytes = response.bytes().context("downloading the PDF")?.to_vec();
+        if !status.is_success() {
+            bail!("downloading the PDF failed: HTTP {status}\n{}", String::from_utf8_lossy(&bytes));
+        }
+        if !bytes.starts_with(b"%PDF") {
+            bail!("Xero did not return a PDF for {invoice_id}");
+        }
+        Ok(bytes)
     }
 
     // MUST NOT be retried automatically: a request that timed out can still have reached Xero, and
@@ -322,5 +416,42 @@ impl Xero {
             return Ok(Value::Null);
         }
         Ok(serde_json::from_str(&body)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn company(name: &str, tenant_id: &str) -> Company {
+        Company { name: name.into(), client_id: "app".into(), tenant_id: tenant_id.into(), refresh_token: "token".into() }
+    }
+
+    #[test]
+    fn one_company_needs_no_name_but_a_wrong_name_still_fails() {
+        let one = [company("Acme Pty Ltd", "t1")];
+        assert_eq!(select(&one, None).unwrap(), 0);
+        assert!(select(&one, Some("Other")).is_err());
+        assert!(select(&[], None).is_err());
+    }
+
+    #[test]
+    fn a_sign_in_replaces_an_old_file_but_not_a_damaged_one() {
+        assert!(parse_companies(br#"{"client_id":"a","tenant_id":"b","refresh_token":"c"}"#).unwrap().is_empty());
+        assert!(parse_companies(br#"{"companies":[{"name":"Acme"}]}"#).is_err());
+        assert!(parse_companies(br#"{"refresh_token":"c"}"#).is_err());
+        assert!(parse_companies(b"{").is_err());
+        let good = br#"{"companies":[{"name":"Acme","client_id":"a","tenant_id":"b","refresh_token":"c"}]}"#;
+        assert_eq!(parse_companies(good).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn several_companies_need_an_exact_name_or_id() {
+        let all = [company("Acme Pty Ltd", "t1"), company("Acme Holdings", "t2"), company("Demo", "t3"), company("Demo", "t4")];
+        assert!(select(&all, None).is_err());
+        assert!(select(&all, Some("Acme")).is_err());
+        assert_eq!(select(&all, Some("acme holdings")).unwrap(), 1);
+        assert!(select(&all, Some("Demo")).is_err());
+        assert_eq!(select(&all, Some("t4")).unwrap(), 3);
     }
 }

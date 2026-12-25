@@ -8,16 +8,16 @@ not a public issue.
 
 ## The refresh token is a live credential
 
-payup stores a Xero refresh token at `~/.config/payup/credentials.json`
-(file mode 0600, under a 0700 directory), with the app's client id and the
-organisation's tenant id. Anyone who can read that file can read and write
-invoices, contacts and attachments in your Xero organisation, can read its
-bank transactions, and can email
-your customers from it, until the token expires or you disconnect the app.
+payup stores a Xero refresh token for each company at
+`~/.config/payup/credentials.json` (file mode 0600, under a 0700 directory),
+with the company's name, its app's client id and its tenant id. Anyone who can
+read that file can read and write invoices, contacts and attachments in every
+signed-in company, can read its bank transactions, and can email your customers
+from it, until the token expires or you disconnect the app.
 
-If the file leaks, remove the connection in Xero (Settings, Connected apps) or
+If the file leaks, do this for every company in it: remove the connection in Xero (Settings, Connected apps) or
 in the Xero developer portal (your app, Connection management). Then run
-`payup login` again.
+`payup login` again for each company.
 
 payup has no client secret. It signs in with the PKCE flow.
 
